@@ -26,6 +26,11 @@ updates:
       # move when ssh-agent-lib adopts ssh-key 0.7.
       - dependency-name: signature
         update-types: [version-update:semver-minor, version-update:semver-major]
+      # ed25519-dalek is listed only to enable `zeroize` on the copy ssh-key
+      # uses. A major bump adds a second, unused copy and silently drops the
+      # wiping; it can only move when ssh-key adopts ed25519-dalek 3.
+      - dependency-name: ed25519-dalek
+        update-types: [version-update:semver-major]
   - package-ecosystem: github-actions
     directory: /
     schedule:
