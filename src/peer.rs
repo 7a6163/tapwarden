@@ -48,7 +48,6 @@ fn describe_with(requester: Process, parent: Option<Process>) -> String {
     }
 }
 
-#[cfg(target_os = "macos")]
 fn executable_path(pid: libc::pid_t) -> Option<PathBuf> {
     use std::os::unix::ffi::OsStringExt;
 
@@ -63,7 +62,6 @@ fn executable_path(pid: libc::pid_t) -> Option<PathBuf> {
     Some(PathBuf::from(std::ffi::OsString::from_vec(buf)))
 }
 
-#[cfg(target_os = "macos")]
 fn parent_pid(pid: libc::pid_t) -> Option<libc::pid_t> {
     let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
@@ -81,16 +79,6 @@ fn parent_pid(pid: libc::pid_t) -> Option<libc::pid_t> {
     // Anything short of the full struct is a failure, not a partial answer.
     // SAFETY: zero-initialized above, so it is valid even if the call wrote nothing.
     (written == size).then(|| unsafe { info.assume_init() }.pbi_ppid as libc::pid_t)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn executable_path(_pid: libc::pid_t) -> Option<PathBuf> {
-    None
-}
-
-#[cfg(not(target_os = "macos"))]
-fn parent_pid(_pid: libc::pid_t) -> Option<libc::pid_t> {
-    None
 }
 
 #[cfg(test)]
