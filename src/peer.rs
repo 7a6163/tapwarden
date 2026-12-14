@@ -13,18 +13,13 @@ use std::path::PathBuf;
 struct Process {
     pid: libc::pid_t,
     path: Option<PathBuf>,
-    /// Where an `ssh` says it is connecting, as typed on its command line.
-    destination: Option<String>,
 }
 
 impl Process {
     fn lookup(pid: libc::pid_t) -> Self {
-        let path = executable_path(pid);
-        let destination = destination(path.as_deref(), arguments(pid));
         Self {
             pid,
-            path,
-            destination,
+            path: executable_path(pid),
         }
     }
 }
@@ -32,12 +27,11 @@ impl Process {
 impl std::fmt::Display for Process {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.path {
-            Some(path) => write!(f, "{} (pid {})", path.display(), self.pid)?,
-            None => write!(f, "pid {}", self.pid)?,
-        }
-        match &self.destination {
-            Some(destination) => write!(f, " connecting to {destination}"),
-            None => Ok(()),
+            Some(path) => {
+                let path = printable(&path.to_string_lossy());
+                write!(f, "{path} (pid {})", self.pid)
+            }
+            None => write!(f, "pid {}", self.pid),
         }
     }
 }
@@ -46,8 +40,22 @@ impl std::fmt::Display for Process {
 /// `/usr/bin/ssh (pid 812), started by /opt/homebrew/bin/git (pid 790)`.
 /// The parent is what tells a user-started `ssh` from one a script spawned.
 /// launchd (pid 1) is left out: it parents every orphan and says nothing.
+/// An `ssh` also gets the destination from its command line.
 pub fn describe(pid: libc::pid_t) -> String {
-    describe_with(Process::lookup(pid), parent_pid(pid).map(Process::lookup))
+    let requester = Process::lookup(pid);
+    let destination = destination(requester.path.as_deref(), || arguments(pid));
+    let who = describe_with(requester, parent_pid(pid).map(Process::lookup));
+    with_destination(who, destination)
+}
+
+/// Worded as what the command line says, not where the signature goes: with
+/// agent forwarding the same `ssh` relays requests the remote host makes.
+/// Last, so a long one cannot push the parent out of a truncated notification.
+fn with_destination(who: String, destination: Option<String>) -> String {
+    match destination {
+        Some(destination) => format!("{who}; ssh destination argument \"{destination}\""),
+        None => who,
+    }
 }
 
 fn describe_with(requester: Process, parent: Option<Process>) -> String {
@@ -71,11 +79,20 @@ fn executable_path(pid: libc::pid_t) -> Option<PathBuf> {
     Some(PathBuf::from(std::ffi::OsString::from_vec(buf)))
 }
 
-/// Where the process at `path`, run with `args`, is connecting — known only
-/// for `ssh`, which is what scp, sftp, git and rsync all spawn.
-fn destination(path: Option<&std::path::Path>, args: Option<Vec<String>>) -> Option<String> {
+/// The destination argument of the process at `path` — only for `ssh`, which
+/// is what scp, sftp, git and rsync all spawn. `args` is not called for
+/// anything else: a command line is not ours to read without a use for it.
+///
+/// The process chose this text and it lands in a prompt and the log, so one
+/// that is not short, visible ASCII is not shown at all: cutting or escaping
+/// it could hide the part after the last `@`, which is the host.
+fn destination(
+    path: Option<&std::path::Path>,
+    args: impl FnOnce() -> Option<Vec<String>>,
+) -> Option<String> {
     let is_ssh = path.and_then(|p| p.file_name()) == Some("ssh".as_ref());
-    ssh_destination(&args.filter(|_| is_ssh)?)
+    ssh_destination(&is_ssh.then(args).flatten()?)
+        .filter(|d| d.len() <= 128 && d.bytes().all(|b| b.is_ascii_graphic()))
 }
 
 /// The command line of `pid`, as the kernel recorded it at exec.
@@ -104,13 +121,15 @@ fn arguments(pid: libc::pid_t) -> Option<Vec<String>> {
     (rc == 0).then(|| parse_procargs(buf.get(..len)?)).flatten()
 }
 
-/// KERN_PROCARGS2 layout: argc, the executable path, NUL padding, then the
-/// NUL-terminated arguments (the environment follows and is not read).
+/// KERN_PROCARGS2 layout: argc, the executable path NUL-padded to 8 bytes,
+/// then the NUL-terminated arguments (the environment follows and is not
+/// read). The padding is computed, not skipped: an empty argv[0] looks like
+/// one more NUL, and skipping it would shift an environment string in.
 fn parse_procargs(buf: &[u8]) -> Option<Vec<String>> {
     let (argc, rest) = buf.split_first_chunk::<4>()?;
     let argc = usize::try_from(i32::from_ne_bytes(*argc)).ok()?;
-    let rest = &rest[rest.iter().position(|&b| b == 0)?..];
-    let rest = &rest[rest.iter().position(|&b| b != 0)?..];
+    let path_len = rest.iter().position(|&b| b == 0)?;
+    let rest = rest.get((path_len + 1).next_multiple_of(8)..)?;
     Some(
         rest.split(|&b| b == 0)
             .take(argc)
@@ -127,10 +146,10 @@ fn ssh_destination(args: &[String]) -> Option<String> {
     let mut args = args.iter().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--" {
-            return args.next().map(|d| printable(d));
+            return args.next().cloned();
         }
         let Some(flags) = arg.strip_prefix('-').filter(|f| !f.is_empty()) else {
-            return Some(printable(arg));
+            return Some(arg.clone());
         };
         // `-p 22` takes the next argument; `-p22` and `-vp22` carry it inline.
         if flags.find(|c| WITH_VALUE.contains(c)) == Some(flags.len() - 1) {
@@ -140,13 +159,15 @@ fn ssh_destination(args: &[String]) -> Option<String> {
     None
 }
 
-/// The process chose this text and it lands in a prompt: no control
-/// characters to fake extra lines with, and no unbounded length.
+/// A path is chosen by whoever placed the binary and lands in a prompt and
+/// the log: nothing that can start a line, reorder text or hide (control
+/// characters, U+2028, bidi overrides, zero-width), while spaces and
+/// non-ASCII letters in real folder names stay.
 fn printable(text: &str) -> String {
-    text.chars()
-        .take(128)
-        .map(|c| if c.is_control() { '?' } else { c })
-        .collect()
+    text.replace(
+        |c: char| !(c.is_alphanumeric() || c.is_ascii_graphic() || c == ' '),
+        "?",
+    )
 }
 
 fn parent_pid(pid: libc::pid_t) -> Option<libc::pid_t> {
@@ -176,7 +197,6 @@ mod tests {
         Process {
             pid,
             path: path.map(PathBuf::from),
-            destination: None,
         }
     }
 
@@ -185,23 +205,53 @@ mod tests {
     }
 
     #[test]
-    fn names_where_an_ssh_is_connecting() {
-        let mut ssh = process(812, Some("/usr/bin/ssh"));
-        ssh.destination = Some("git@github.com".into());
+    fn the_destination_is_quoted_as_an_argument_after_the_parent() {
+        let who = || "/usr/bin/ssh (pid 812), started by /usr/bin/git (pid 790)".to_string();
         assert_eq!(
-            describe_with(ssh, Some(process(790, Some("/usr/bin/git")))),
-            "/usr/bin/ssh (pid 812) connecting to git@github.com, started by /usr/bin/git (pid 790)"
+            with_destination(who(), Some("git@github.com".into())),
+            "/usr/bin/ssh (pid 812), started by /usr/bin/git (pid 790); \
+             ssh destination argument \"git@github.com\""
         );
+        assert_eq!(with_destination(who(), None), who());
     }
 
     #[test]
-    fn only_an_executable_named_ssh_is_read_for_a_destination() {
-        let dest = |path: Option<&str>| destination(path.map(str::as_ref), Some(args("x host")));
-        assert_eq!(dest(Some("/usr/bin/ssh")), Some("host".to_string()));
-        assert_eq!(dest(Some("/usr/bin/ssh-keygen")), None);
-        assert_eq!(dest(Some("/opt/homebrew/bin/git")), None);
-        assert_eq!(dest(None), None);
-        assert_eq!(destination(Some("/usr/bin/ssh".as_ref()), None), None);
+    fn only_an_executable_named_ssh_has_its_arguments_read() {
+        let ssh = |line: &str| destination(Some("/usr/bin/ssh".as_ref()), || Some(args(line)));
+        assert_eq!(ssh("ssh -p 22 host cmd"), Some("host".to_string()));
+        assert_eq!(destination(Some("/usr/bin/ssh".as_ref()), || None), None);
+        for other in [Some("/usr/bin/ssh-keygen"), Some("/usr/bin/git"), None] {
+            // Arguments that would give a destination, were they read.
+            let read = || Some(args("ssh host"));
+            assert_eq!(destination(other.map(str::as_ref), read), None);
+        }
+    }
+
+    /// Shown whole or not at all: no escaping or cutting that could leave a
+    /// believable prefix of something else.
+    #[test]
+    fn a_destination_that_is_not_short_visible_ascii_is_not_shown() {
+        let ssh = |dest: String| {
+            destination(Some("/usr/bin/ssh".as_ref()), || {
+                Some(vec!["ssh".into(), dest])
+            })
+        };
+        assert_eq!(ssh("h".repeat(128)), Some("h".repeat(128)));
+        assert_eq!(ssh("h".repeat(129)), None);
+        for forged in ["a\nb", "a b", "a\u{2028}b", "a\u{202e}b", "a\u{200b}b", "é"] {
+            assert_eq!(ssh(forged.to_string()), None, "{forged:?}");
+        }
+    }
+
+    #[test]
+    fn a_path_cannot_forge_prompt_or_log_lines() {
+        let forged = process(7, Some("/tmp/x\ndenied\u{2028}\u{202e}\u{200b}/ssh"));
+        assert_eq!(forged.to_string(), "/tmp/x?denied???/ssh (pid 7)");
+        let real = process(7, Some("/Users/z/Application Support/工具/ssh"));
+        assert_eq!(
+            real.to_string(),
+            "/Users/z/Application Support/工具/ssh (pid 7)"
+        );
     }
 
     #[test]
@@ -220,20 +270,16 @@ mod tests {
     }
 
     #[test]
-    fn a_destination_cannot_forge_prompt_lines_or_run_on() {
-        assert_eq!(
-            ssh_destination(&["ssh".into(), "host\nApproved by\u{7}root".into()]),
-            Some("host?Approved by?root".into())
-        );
-        let long = ssh_destination(&["ssh".into(), "h".repeat(500)]).unwrap();
-        assert_eq!(long, "h".repeat(128));
-    }
-
-    #[test]
     fn reads_arguments_out_of_the_kernel_layout() {
         let mut buf = 2i32.to_ne_bytes().to_vec();
-        buf.extend(b"/usr/bin/ssh\0\0\0ssh\0host\0HOME=/x\0");
+        buf.extend(b"/usr/bin/ssh\0\0\0\0ssh\0host\0HOME=/x\0");
         assert_eq!(parse_procargs(&buf), Some(args("ssh host")));
+        // An empty argv[0] stays an argument instead of pulling HOME in.
+        let mut empty = 2i32.to_ne_bytes().to_vec();
+        empty.extend(b"/usr/bin/ssh\0\0\0\0\0host\0HOME=/x\0");
+        assert_eq!(parse_procargs(&empty), Some(args(" host")));
+        // Cut off inside the padding.
+        assert_eq!(parse_procargs(&buf[..18]), None);
         assert_eq!(parse_procargs(&buf[..3]), None);
         assert_eq!(parse_procargs(&(-1i32).to_ne_bytes()), None);
         // No arguments after the path.

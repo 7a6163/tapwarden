@@ -310,11 +310,19 @@ cargo test touch_id_prompt_manual -- --ignored --nocapture
   wiped from memory when dropped. This is best effort: it narrows what a
   memory dump can show, it does not defend against injected code.
 - The prompt names the requesting process and its parent (from the socket's
-  peer credentials) and, for `ssh`, the destination on its command line
-  (`/usr/bin/ssh (pid 812) connecting to git@github.com`); every verdict is
-  logged with them. This is a hint for the human, not an access check: a
-  same-uid process can name its binary and its arguments anything, and a
-  `Host` alias is shown as typed, so approve only requests you just started.
+  peer credentials) and, for `ssh`, the destination argument on its command
+  line (`…; ssh destination argument "git@github.com"`); every verdict is
+  logged with them, so a user name in the destination ends up in the log.
+  This is a hint for the human, not an access check, so approve only requests
+  you just started:
+  - a same-uid process can name its binary and its arguments anything, and
+    can hand an open agent connection to another process or `exec` a real
+    `ssh` after connecting;
+  - the destination is what was typed, not what `ssh` resolved: a `Host`
+    alias, `-o HostName=`, `-l`, `-p` or `-J` can point it elsewhere;
+  - with agent forwarding (`ssh -A`), requests the remote host makes arrive
+    through the same local `ssh` and show its destination, not the host the
+    signature will be used on.
 - With `credentials: keychain` (Vaultwarden), the backend credentials live in
   the macOS Keychain and **every read tapwarden makes is gated by a Touch ID
   prompt** — a recent signature approval (`grace` mode) never unlocks them.
