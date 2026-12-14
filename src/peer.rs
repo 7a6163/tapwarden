@@ -20,12 +20,7 @@ struct Process {
 impl Process {
     fn lookup(pid: libc::pid_t) -> Self {
         let path = executable_path(pid);
-        // scp, sftp, git and rsync all spawn `ssh`, so that is the one to read.
-        let is_ssh = path.as_deref().and_then(|p| p.file_name()) == Some("ssh".as_ref());
-        let destination = is_ssh
-            .then(|| arguments(pid))
-            .flatten()
-            .and_then(|args| ssh_destination(&args));
+        let destination = destination(path.as_deref(), arguments(pid));
         Self {
             pid,
             path,
@@ -76,6 +71,13 @@ fn executable_path(pid: libc::pid_t) -> Option<PathBuf> {
     Some(PathBuf::from(std::ffi::OsString::from_vec(buf)))
 }
 
+/// Where the process at `path`, run with `args`, is connecting — known only
+/// for `ssh`, which is what scp, sftp, git and rsync all spawn.
+fn destination(path: Option<&std::path::Path>, args: Option<Vec<String>>) -> Option<String> {
+    let is_ssh = path.and_then(|p| p.file_name()) == Some("ssh".as_ref());
+    ssh_destination(&args.filter(|_| is_ssh)?)
+}
+
 /// The command line of `pid`, as the kernel recorded it at exec.
 fn arguments(pid: libc::pid_t) -> Option<Vec<String>> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
@@ -98,10 +100,8 @@ fn arguments(pid: libc::pid_t) -> Option<Vec<String>> {
             0,
         )
     };
-    if rc != 0 {
-        return None;
-    }
-    parse_procargs(buf.get(..len)?)
+    // Fails only if the process exited or re-exec'd since the size query.
+    (rc == 0).then(|| parse_procargs(buf.get(..len)?)).flatten()
 }
 
 /// KERN_PROCARGS2 layout: argc, the executable path, NUL padding, then the
@@ -192,6 +192,16 @@ mod tests {
             describe_with(ssh, Some(process(790, Some("/usr/bin/git")))),
             "/usr/bin/ssh (pid 812) connecting to git@github.com, started by /usr/bin/git (pid 790)"
         );
+    }
+
+    #[test]
+    fn only_an_executable_named_ssh_is_read_for_a_destination() {
+        let dest = |path: Option<&str>| destination(path.map(str::as_ref), Some(args("x host")));
+        assert_eq!(dest(Some("/usr/bin/ssh")), Some("host".to_string()));
+        assert_eq!(dest(Some("/usr/bin/ssh-keygen")), None);
+        assert_eq!(dest(Some("/opt/homebrew/bin/git")), None);
+        assert_eq!(dest(None), None);
+        assert_eq!(destination(Some("/usr/bin/ssh".as_ref()), None), None);
     }
 
     #[test]
