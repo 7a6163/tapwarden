@@ -2,7 +2,11 @@
 
 ![tapwarden — a Touch ID gated SSH agent for Bitwarden](docs/banner.webp)
 
+[![crates.io](https://img.shields.io/crates/v/tapwarden)](https://crates.io/crates/tapwarden)
+[![CI](https://github.com/7a6163/tapwarden/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/7a6163/tapwarden/actions/workflows/ci.yml)
 [![codecov](https://codecov.io/gh/7a6163/tapwarden/graph/badge.svg)](https://codecov.io/gh/7a6163/tapwarden)
+[![MSRV](https://img.shields.io/crates/msrv/tapwarden)](Cargo.toml)
+![platform: macOS](https://img.shields.io/badge/platform-macOS-lightgrey)
 
 An SSH agent that serves keys from **Bitwarden Secrets Manager** or a
 **self-hosted Vaultwarden** and requires a **physical tap — Touch ID or a

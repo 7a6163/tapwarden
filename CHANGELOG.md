@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.6] - 2026-12-17
 
 ### Added
 
@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Executable paths in the prompt and the sign log no longer carry control,
   line-separator, bidi or zero-width characters, which a same-uid process
   could use to forge prompt or log lines.
+- serde_json 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650,
+  RUSTSEC-2026-0659) and serde 1.0.230 (1.0.229 was yanked). Lockfile only.
 
 ## [0.3.5] - 2026-11-30
 
