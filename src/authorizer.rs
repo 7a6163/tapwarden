@@ -15,9 +15,13 @@ pub enum AuthContext<'a> {
         key_comment: &'a str,
         /// Stable SHA-256 public-key fingerprint used to scope grace windows.
         key_fingerprint: &'a str,
-        /// The process on the other end of the connection (`peer::describe`),
-        /// or `None` when the kernel would not say. Shown, never trusted.
+        /// The process on the other end of the connection
+        /// (`peer::Requester::description`), or `None` when the kernel would
+        /// not say. Shown, never trusted.
         requester: Option<&'a str>,
+        /// Which requests an approval of this one extends to in `Grace`
+        /// (`peer::Requester::scope`). `None`: this request always prompts.
+        grace_scope: Option<&'a str>,
     },
     /// Reading stored backend credentials (e.g. from the macOS Keychain).
     UnlockCredentials { reason: &'a str },
@@ -372,11 +376,14 @@ impl Approval {
 
 /// `AuthMode::Grace`: skip re-prompting if the last *successful* approval was
 /// within `window`; otherwise delegate to `inner`. Denials are never cached.
-/// Approvals are scoped per key: approving key A never authorizes key B.
+/// Approvals are scoped per key and per requester scope: approving key A
+/// never authorizes key B, and approving one program or destination never
+/// authorizes another. A request without a scope always prompts.
 pub struct Grace {
     inner: Box<dyn Authorizer>,
     window: Duration,
-    last: Mutex<HashMap<String, Approval>>,
+    /// Keyed by (key fingerprint, requester scope).
+    last: Mutex<HashMap<(String, String), Approval>>,
 }
 
 impl Grace {
@@ -393,13 +400,17 @@ impl Grace {
 impl Authorizer for Grace {
     async fn approve(&self, ctx: &AuthContext<'_>) -> Result<bool> {
         // INVARIANT: only signatures ride the grace window. A credential
-        // unlock always reaches the inner prompt and is never cached.
+        // unlock always reaches the inner prompt and is never cached — and so
+        // does a signature for a requester that could not be told apart.
         let AuthContext::Sign {
-            key_fingerprint, ..
+            key_fingerprint,
+            grace_scope: Some(scope),
+            ..
         } = ctx
         else {
             return self.inner.approve(ctx).await;
         };
+        let key = (key_fingerprint.to_string(), scope.to_string());
 
         // ponytail: std Mutex, never held across an await; poisoning is unreachable
         // because the critical sections cannot panic.
@@ -407,7 +418,7 @@ impl Authorizer for Grace {
             .last
             .lock()
             .expect("grace lock poisoned")
-            .get(*key_fingerprint)
+            .get(&key)
             .is_some_and(|approval| approval.within(self.window));
         if within_window {
             return Ok(true);
@@ -415,10 +426,10 @@ impl Authorizer for Grace {
 
         let approved = self.inner.approve(ctx).await?;
         if approved {
-            self.last
-                .lock()
-                .expect("grace lock poisoned")
-                .insert(key_fingerprint.to_string(), Approval::now());
+            let mut last = self.last.lock().expect("grace lock poisoned");
+            // Each entry cost a touch, so this stays small; expired ones go here.
+            last.retain(|_, approval| approval.within(self.window));
+            last.insert(key, Approval::now());
         }
         Ok(approved)
     }
@@ -491,6 +502,7 @@ mod tests {
             key_comment: "work@laptop",
             key_fingerprint: "SHA256:key-a",
             requester,
+            grace_scope: None,
         };
         assert_eq!(
             prompt_reason(&sign(Some("/usr/bin/ssh (pid 812)"))),
@@ -515,16 +527,25 @@ mod tests {
                 key_comment: "work@laptop",
                 key_fingerprint: "SHA256:key-a",
                 requester: Some("/usr/bin/ssh (pid 812)"),
+                grace_scope: None,
             }),
             "Touch your security key to sign an SSH request with key \"work@laptop\" for /usr/bin/ssh (pid 812)"
         );
     }
 
     fn ctx() -> AuthContext<'static> {
+        scoped("SHA256:key-a", Some("ssh to dev"))
+    }
+
+    fn scoped(
+        key_fingerprint: &'static str,
+        grace_scope: Option<&'static str>,
+    ) -> AuthContext<'static> {
         AuthContext::Sign {
             key_comment: "test@key",
-            key_fingerprint: "SHA256:key-a",
+            key_fingerprint,
             requester: None,
+            grace_scope,
         }
     }
 
@@ -580,11 +601,7 @@ mod tests {
         let grace = Grace::new(inner, Duration::from_secs(3600));
 
         assert!(grace.approve(&ctx()).await.unwrap());
-        let other = AuthContext::Sign {
-            key_comment: "test@key",
-            key_fingerprint: "SHA256:key-b",
-            requester: None,
-        };
+        let other = scoped("SHA256:key-b", Some("ssh to dev"));
         assert!(grace.approve(&other).await.unwrap());
         assert_eq!(
             calls.load(Ordering::SeqCst),
@@ -594,6 +611,53 @@ mod tests {
         // The original key is still within its own window.
         assert!(grace.approve(&ctx()).await.unwrap());
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn grace_approval_does_not_extend_to_another_requester_scope() {
+        let (inner, calls) = counting(true);
+        let grace = Grace::new(inner, Duration::from_secs(3600));
+
+        assert!(grace.approve(&ctx()).await.unwrap());
+        let prod = scoped("SHA256:key-a", Some("ssh to prod"));
+        assert!(grace.approve(&prod).await.unwrap());
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "the same key for another scope must re-prompt inside the window"
+        );
+        // Each scope keeps its own window.
+        assert!(grace.approve(&ctx()).await.unwrap());
+        assert!(grace.approve(&prod).await.unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_request_without_a_scope_always_prompts_and_opens_no_window() {
+        let (inner, calls) = counting(true);
+        let grace = Grace::new(inner, Duration::from_secs(3600));
+        let unscoped = || scoped("SHA256:key-a", None);
+
+        assert!(grace.approve(&ctx()).await.unwrap());
+        assert!(grace.approve(&unscoped()).await.unwrap());
+        assert!(grace.approve(&unscoped()).await.unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn expired_approvals_are_dropped_when_a_new_one_is_recorded() {
+        let (inner, _calls) = counting(true);
+        let grace = Grace::new(inner, Duration::ZERO);
+        for scope in ["a", "b", "c"] {
+            assert!(
+                grace
+                    .approve(&scoped("SHA256:key-a", Some(scope)))
+                    .await
+                    .unwrap()
+            );
+        }
+        // A zero window expires everything at once: only the newest is kept.
+        assert_eq!(grace.last.lock().unwrap().len(), 1);
     }
 
     #[test]
@@ -691,6 +755,7 @@ mod tests {
                 key_comment: "m0-poc@tapwarden",
                 key_fingerprint: "SHA256:m0-poc",
                 requester: Some("the touch_id_prompt_manual test"),
+                grace_scope: None,
             })
             .await;
         println!("Biometric::approve returned: {result:?}");
