@@ -10,6 +10,7 @@ mod keychain;
 mod peer;
 mod runtime_paths;
 mod secret_source;
+mod session_bind;
 mod setup;
 #[cfg(test)]
 mod test_support;

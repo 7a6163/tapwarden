@@ -48,6 +48,12 @@ pub struct Requester {
     /// What a grace approval extends to (`scope`), or `None` when there is
     /// not enough to tell this request from an unrelated one.
     pub scope: Option<String>,
+    /// `description` without the command-line destination, for when the
+    /// destination is known from a verified session binding instead.
+    pub who: String,
+    /// `scope` without the destination (`program`), to be completed with the
+    /// verified one. `None` under the same rule as `scope`.
+    pub program: Option<String>,
 }
 
 /// Look up the process `pid` and the one that started it.
@@ -55,39 +61,42 @@ pub fn identify(pid: libc::pid_t) -> Requester {
     let requester = Process::lookup(pid);
     let parent = parent_pid(pid).map(Process::lookup);
     let destination = destination(requester.path.as_deref(), || arguments(pid));
+    let program = program(&requester, parent.as_ref());
+    let is_ssh = is_ssh(requester.path.as_deref());
+    let who = describe_with(requester, parent);
     Requester {
-        scope: scope(&requester, parent.as_ref(), destination.as_deref()),
-        description: with_destination(describe_with(requester, parent), destination),
+        scope: scope(program.as_deref(), is_ssh, destination.as_deref()),
+        description: with_destination(who.clone(), destination),
+        who,
+        program,
     }
 }
 
-/// The same program, started by the same program, going to the same place —
-/// without pids, so the next `git fetch` is the same scope as the last one.
-/// Every part is something a same-uid process can imitate: this keeps an
-/// approval from covering unrelated requests by accident, not by attack.
+/// The same program, started by the same program — without pids, so the next
+/// `git fetch` is the same as the last one. Both are something a same-uid
+/// process can imitate: this keeps an approval from covering unrelated
+/// requests by accident, not by attack.
 ///
-/// No scope when a part is missing where it should exist: an unknown
-/// executable, an unknown parent, or an `ssh` whose destination is not shown.
-/// What the prompt could not name, an approval does not extend to.
-fn scope(
-    requester: &Process,
-    parent: Option<&Process>,
-    destination: Option<&str>,
-) -> Option<String> {
-    let path = requester.path.as_deref()?;
+/// `None` when a part is missing where it should exist: an unknown
+/// executable or an unknown parent. What the prompt could not name, an
+/// approval does not extend to.
+fn program(requester: &Process, parent: Option<&Process>) -> Option<String> {
+    let path = requester.path.as_deref()?.to_string_lossy();
     let parent = match parent.filter(|p| p.pid > 1) {
         Some(parent) => parent.path.as_deref()?.to_string_lossy(),
         None => "".into(),
     };
-    if is_ssh(Some(path)) && destination.is_none() {
+    // NUL cannot occur in a path or an argument, so the parts cannot run together.
+    Some(format!("{path}\0{parent}"))
+}
+
+/// `program` going to the same place. An `ssh` whose destination is not
+/// shown has no scope, under the same rule as `program`.
+fn scope(program: Option<&str>, is_ssh: bool, destination: Option<&str>) -> Option<String> {
+    if is_ssh && destination.is_none() {
         return None;
     }
-    // NUL cannot occur in a path or an argument, so the parts cannot run together.
-    let destination = destination.unwrap_or("");
-    Some(format!(
-        "{}\0{parent}\0{destination}",
-        path.to_string_lossy()
-    ))
+    Some(format!("{}\0{}", program?, destination.unwrap_or("")))
 }
 
 fn is_ssh(path: Option<&std::path::Path>) -> bool {
@@ -250,44 +259,58 @@ mod tests {
     }
 
     #[test]
-    fn a_scope_is_the_program_its_parent_and_the_destination_without_pids() {
+    fn a_program_is_the_executable_and_its_parent_without_pids() {
         let ssh = |pid| process(pid, Some("/usr/bin/ssh"));
         let git = |pid| process(pid, Some("/usr/bin/git"));
-        let github = Some("git@github.com");
-        let fetch = scope(&ssh(812), Some(&git(790)), github);
-        assert_eq!(
-            fetch.as_deref(),
-            Some("/usr/bin/ssh\0/usr/bin/git\0git@github.com")
-        );
-        // The next run of the same command is the same scope.
-        assert_eq!(scope(&ssh(901), Some(&git(900)), github), fetch);
+        let fetch = program(&ssh(812), Some(&git(790)));
+        assert_eq!(fetch.as_deref(), Some("/usr/bin/ssh\0/usr/bin/git"));
+        // The next run of the same command is the same program.
+        assert_eq!(program(&ssh(901), Some(&git(900))), fetch);
 
-        let other_destination = scope(&ssh(812), Some(&git(790)), Some("prod"));
-        let other_parent = scope(&ssh(812), Some(&process(790, Some("/tmp/x"))), github);
-        let other_program = scope(&process(812, Some("/tmp/ssh")), Some(&git(790)), github);
-        for other in [other_destination, other_parent, other_program] {
+        let other_parent = program(&ssh(812), Some(&process(790, Some("/tmp/x"))));
+        let other_program = program(&process(812, Some("/tmp/ssh")), Some(&git(790)));
+        for other in [other_parent, other_program] {
             assert!(other.is_some() && other != fetch, "{other:?}");
         }
     }
 
     #[test]
-    fn launchd_and_a_missing_parent_scope_alike() {
+    fn launchd_and_a_missing_parent_are_the_same_program() {
         let keygen = process(812, Some("/usr/bin/ssh-keygen"));
-        let orphan = Some("/usr/bin/ssh-keygen\0\0".to_string());
-        assert_eq!(scope(&keygen, None, None), orphan);
+        let orphan = Some("/usr/bin/ssh-keygen\0".to_string());
+        assert_eq!(program(&keygen, None), orphan);
         let launchd = process(1, Some("/sbin/launchd"));
-        assert_eq!(scope(&keygen, Some(&launchd), None), orphan);
-        assert_eq!(scope(&keygen, Some(&process(0, None)), None), orphan);
+        assert_eq!(program(&keygen, Some(&launchd)), orphan);
+        assert_eq!(program(&keygen, Some(&process(0, None))), orphan);
     }
 
     #[test]
-    fn there_is_no_scope_for_what_the_prompt_could_not_name() {
-        let ssh = process(812, Some("/usr/bin/ssh"));
+    fn there_is_no_program_for_what_the_prompt_could_not_name() {
         let zsh = process(790, Some("/bin/zsh"));
-        assert_eq!(scope(&process(812, None), Some(&zsh), Some("host")), None);
-        assert_eq!(scope(&ssh, Some(&process(790, None)), Some("host")), None);
-        assert_eq!(scope(&ssh, Some(&zsh), None), None);
-        assert!(scope(&ssh, Some(&zsh), Some("host")).is_some());
+        assert_eq!(program(&process(812, None), Some(&zsh)), None);
+        let ssh = process(812, Some("/usr/bin/ssh"));
+        assert_eq!(program(&ssh, Some(&process(790, None))), None);
+    }
+
+    #[test]
+    fn a_scope_is_the_program_and_its_destination() {
+        let ssh = Some("/usr/bin/ssh\0/bin/zsh");
+        assert_eq!(
+            scope(ssh, true, Some("host")).as_deref(),
+            Some("/usr/bin/ssh\0/bin/zsh\0host")
+        );
+        assert_ne!(
+            scope(ssh, true, Some("prod")),
+            scope(ssh, true, Some("host"))
+        );
+        // An ssh whose destination is not shown, and an unknown program.
+        assert_eq!(scope(ssh, true, None), None);
+        assert_eq!(scope(None, false, None), None);
+        assert_eq!(scope(None, true, Some("host")), None);
+        assert_eq!(
+            scope(Some("/usr/bin/ssh-keygen\0"), false, None).as_deref(),
+            Some("/usr/bin/ssh-keygen\0\0")
+        );
     }
 
     #[test]
@@ -432,10 +455,10 @@ mod tests {
                 .starts_with(&format!("{} (pid {pid})", exe.display())),
             "{found:?}"
         );
-        assert_eq!(
-            found.scope,
-            Some(format!("{}\0{}\0", exe.display(), parent.display()))
-        );
+        let program = format!("{}\0{}", exe.display(), parent.display());
+        assert_eq!(found.scope, Some(format!("{program}\0")));
+        assert_eq!(found.program, Some(program));
+        assert_eq!(found.who, found.description);
     }
 
     #[test]
@@ -447,7 +470,9 @@ mod tests {
             identify(-1),
             Requester {
                 description: "pid -1".into(),
-                scope: None
+                scope: None,
+                who: "pid -1".into(),
+                program: None,
             }
         );
     }

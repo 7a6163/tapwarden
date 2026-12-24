@@ -6,7 +6,7 @@ use anyhow::{Context as _, Result, bail};
 use signature::Signer as _;
 use ssh_agent_lib::agent::{Agent, Session, listen};
 use ssh_agent_lib::error::AgentError;
-use ssh_agent_lib::proto::{Identity, PublicCredential, SignRequest};
+use ssh_agent_lib::proto::{Extension, Identity, ProtoError, PublicCredential, SignRequest};
 use ssh_key::{Algorithm, HashAlg, PrivateKey, Signature};
 use tokio::net::{UnixListener, UnixStream};
 use uuid::Uuid;
@@ -14,6 +14,7 @@ use uuid::Uuid;
 use crate::authorizer::{AuthContext, Authorizer, Biometric, Grace, YubikeyTouch};
 use crate::config::{AuthFactor, AuthMode, Backend, Config, CredentialSource};
 use crate::secret_source::{BwsCredentials, BwsRest, SecretData, SecretFetcher};
+use crate::session_bind::{self, Binds, Target};
 use crate::vaultwarden::{VaultwardenFetcher, VwCredentials};
 use crate::{peer, runtime_paths};
 
@@ -98,6 +99,11 @@ struct KeyService {
     /// Where skipped-secret lines go: stderr, which launchd appends to the
     /// agent log. Replaceable so tests can read what would be logged.
     log: Box<dyn Fn(&str) + Send + Sync>,
+    /// `known_hosts` files that name a verified host key in the prompt. Read
+    /// per signature, so a host accepted a moment ago already has its name.
+    known_hosts: Vec<std::path::PathBuf>,
+    /// `authorization.allow_forwarded`.
+    allow_forwarded: bool,
 }
 
 impl KeyService {
@@ -113,6 +119,8 @@ impl KeyService {
             keys: tokio::sync::Mutex::new(HashMap::new()),
             loading: tokio::sync::Mutex::new(HashMap::new()),
             log: Box::new(|line| eprintln!("{line}")),
+            known_hosts: Vec::new(),
+            allow_forwarded: false,
         }
     }
 
@@ -192,13 +200,15 @@ impl KeyService {
             .collect()
     }
 
-    /// `requester` is the connected process (`peer::identify`). Its
-    /// description is shown in the prompt and the log; its scope only narrows
-    /// what a grace approval covers. Neither can approve anything.
+    /// `requester` is the connected process (`peer::identify`) and `target`
+    /// what the connection's session binds say about this request. Together
+    /// they are shown in the prompt and the log and narrow what a grace
+    /// approval covers; they can refuse a request, never approve one.
     async fn sign(
         &self,
         request: SignRequest,
         requester: Option<&peer::Requester>,
+        target: &Target,
     ) -> Result<Signature, AgentError> {
         // The key is cloned out and the lock dropped before the prompt, so a
         // pending Touch ID prompt never blocks other clients.
@@ -207,12 +217,24 @@ impl KeyService {
 
         // INVARIANT: every sign passes through the Authorizer before the key
         // is used — this gate is tapwarden's whole point.
-        let description = requester.map(|r| r.description.as_str());
+        let origin = session_bind::origin(
+            requester,
+            target,
+            &session_bind::known_hosts(&self.known_hosts),
+        );
+        let description = origin.description.as_deref();
+        if let Some(reason) = session_bind::refusal(target, self.allow_forwarded) {
+            (self.log)(&format!(
+                "tapwarden: signature with key \"{comment}\" for {}: refused, {reason}",
+                description.unwrap_or("an unidentified process")
+            ));
+            return Err(AgentError::Failure);
+        }
         let ctx = AuthContext::Sign {
             key_comment: &comment,
             key_fingerprint: &fingerprint,
             requester: description,
-            grace_scope: requester.and_then(|r| r.scope.as_deref()),
+            grace_scope: origin.scope.as_deref(),
         };
         let verdict = self.authorizer.approve(&ctx).await;
         // An audit trail of who asked, for both factors — a YubiKey touch has
@@ -240,6 +262,8 @@ struct TapwardenSession {
     service: Arc<KeyService>,
     /// Who connected, looked up once when the connection is accepted.
     requester: Option<peer::Requester>,
+    /// The sessions this connection has been bound to.
+    binds: Binds,
 }
 
 #[ssh_agent_lib::async_trait]
@@ -249,7 +273,21 @@ impl Session for TapwardenSession {
     }
 
     async fn sign(&mut self, request: SignRequest) -> Result<Signature, AgentError> {
-        self.service.sign(request, self.requester.as_ref()).await
+        let target = self.binds.target(&request.data);
+        self.service
+            .sign(request, self.requester.as_ref(), &target)
+            .await
+    }
+
+    /// `session-bind@openssh.com` only. A bind that is refused fails the
+    /// extension request, which `ssh` shrugs off; what it then asks to have
+    /// signed is judged by the binds that were accepted.
+    async fn extension(&mut self, extension: Extension) -> Result<Option<Extension>, AgentError> {
+        if extension.name != session_bind::EXTENSION {
+            return Err(ProtoError::UnsupportedCommand { command: 27 }.into());
+        }
+        let bound = self.binds.add(extension.details.as_ref());
+        bound.then_some(None).ok_or(AgentError::Failure)
     }
 }
 
@@ -261,8 +299,21 @@ impl Agent<UnixListener> for TapwardenAgent {
         TapwardenSession {
             service: self.0.clone(),
             requester: requester(socket),
+            binds: Binds::default(),
         }
     }
+}
+
+/// Where OpenSSH looks for host keys by default (`UserKnownHostsFile`,
+/// `GlobalKnownHostsFile`). A host kept only in a custom file is shown as
+/// unknown, with its fingerprint.
+fn known_hosts_files(home: Option<std::ffi::OsString>) -> Vec<std::path::PathBuf> {
+    let user = home.map(|home| std::path::PathBuf::from(home).join(".ssh"));
+    let user = user
+        .iter()
+        .flat_map(|ssh| ["known_hosts", "known_hosts2"].map(|f| ssh.join(f)));
+    let system = ["ssh_known_hosts", "ssh_known_hosts2"].map(|f| format!("/etc/ssh/{f}").into());
+    user.chain(system).collect()
 }
 
 /// The connected process, via the kernel's peer credentials. Looked up at
@@ -385,11 +436,14 @@ async fn serve(config: Config, socket: std::path::PathBuf) -> Result<()> {
     // One authorizer instance gates both signatures and (for the keychain
     // credential source) backend credential reads — the latter always prompt.
     let authorizer = build_authorizer(&config)?;
-    let service = Arc::new(KeyService::new(
+    let mut service = KeyService::new(
         secret_ids,
         build_fetcher(&config, authorizer.clone())?,
         authorizer,
-    ));
+    );
+    service.known_hosts = known_hosts_files(std::env::var_os("HOME"));
+    service.allow_forwarded = config.authorization.allow_forwarded;
+    let service = Arc::new(service);
 
     let listener = claim_socket(&socket).await?;
 
@@ -613,7 +667,7 @@ authorization:
     async fn sign_approved_produces_signature() {
         let (service, calls, request) = service_with(true);
         let sig = service
-            .sign(request, None)
+            .sign(request, None, &Target::Unbound)
             .await
             .expect("approved sign must succeed");
         assert_eq!(sig.algorithm(), Algorithm::Ed25519);
@@ -624,7 +678,7 @@ authorization:
     async fn sign_denied_returns_failure_without_signing() {
         let (service, calls, request) = service_with(false);
         let err = service
-            .sign(request, None)
+            .sign(request, None, &Target::Unbound)
             .await
             .expect_err("denied sign must fail");
         assert!(
@@ -641,8 +695,11 @@ authorization:
     #[tokio::test]
     async fn per_use_prompts_on_every_sign() {
         let (service, calls, request) = service_with(true);
-        service.sign(request.clone(), None).await.unwrap();
-        service.sign(request, None).await.unwrap();
+        service
+            .sign(request.clone(), None, &Target::Unbound)
+            .await
+            .unwrap();
+        service.sign(request, None, &Target::Unbound).await.unwrap();
         assert_eq!(
             calls.load(Ordering::SeqCst),
             2,
@@ -663,9 +720,11 @@ authorization:
         let to = |scope: &str| peer::Requester {
             description: "ssh".into(),
             scope: Some(scope.into()),
+            who: "ssh".into(),
+            program: None,
         };
         let (dev, prod) = (to("dev"), to("prod"));
-        let sign = |requester| service.sign(request.clone(), requester);
+        let sign = |requester| service.sign(request.clone(), requester, &Target::Unbound);
 
         sign(Some(&dev)).await.unwrap();
         sign(Some(&dev)).await.unwrap();
@@ -772,6 +831,256 @@ authorization:
         );
     }
 
+    /// A session over a socket pair, with what its authorizer was asked and
+    /// what the service logged. Both ends are this process, so it is the peer.
+    struct Bound {
+        session: TapwardenSession,
+        asked: Arc<std::sync::Mutex<Vec<Asked>>>,
+        log: Arc<std::sync::Mutex<Vec<String>>>,
+        request: SignRequest,
+        _client: UnixStream,
+    }
+
+    fn bound_session(configure: impl FnOnce(&mut KeyService)) -> Bound {
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (mut service, request) = service_with_authorizer(Arc::new(Recording {
+            allow: true,
+            requesters: asked.clone(),
+        }));
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        service.log = Box::new({
+            let log = log.clone();
+            move |line: &str| log.lock().unwrap().push(line.to_string())
+        });
+        configure(&mut service);
+        let (stream, _client) = UnixStream::pair().unwrap();
+        Bound {
+            session: TapwardenSession {
+                service: Arc::new(service),
+                requester: requester(&stream),
+                binds: Binds::default(),
+            },
+            asked,
+            log,
+            request,
+            _client,
+        }
+    }
+
+    impl Bound {
+        async fn bind(&mut self, payload: Vec<u8>) -> Result<Option<Extension>, AgentError> {
+            let extension = Extension {
+                name: session_bind::EXTENSION.into(),
+                details: payload.into(),
+            };
+            self.session.extension(extension).await
+        }
+
+        async fn sign(&mut self, data: Vec<u8>) -> Result<Signature, AgentError> {
+            let request = SignRequest {
+                data,
+                ..self.request.clone()
+            };
+            self.session.sign(request).await
+        }
+    }
+
+    use crate::session_bind::fixtures::{bind, blob, host, proven, raw_bind, request as userauth};
+
+    /// The whole point of the bind: the prompt and the grace scope name the
+    /// host that signed the session, not what the client's argv says.
+    #[tokio::test]
+    async fn a_bound_session_asks_about_the_verified_host() {
+        let prod = host(1);
+        let known_hosts = crate::test_support::TmpDir::new("agent-known-hosts");
+        let file = known_hosts.join("known_hosts");
+        let line = format!("prod.example {}\n", prod.public_key().to_openssh().unwrap());
+        std::fs::write(&file, line).unwrap();
+        let mut bound = bound_session(|service| service.known_hosts = vec![file]);
+
+        assert!(matches!(
+            bound.bind(bind(&prod, b"sid", false)).await,
+            Ok(None)
+        ));
+        bound
+            .sign(userauth(b"sid", Some(&blob(&prod))))
+            .await
+            .unwrap();
+
+        let me = peer::identify(std::process::id() as libc::pid_t);
+        let fingerprint = proven(&prod).key.fingerprint(HashAlg::Sha256);
+        assert_eq!(
+            *bound.asked.lock().unwrap(),
+            [(
+                Some(format!(
+                    "{}; to host \"prod.example\" (verified by its host key)",
+                    me.who
+                )),
+                Some(format!("{}\0{fingerprint}", me.program.unwrap())),
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_for_another_session_is_refused_before_anyone_is_asked() {
+        let prod = host(1);
+        let mut bound = bound_session(|_| {});
+        bound.bind(bind(&prod, b"sid", false)).await.unwrap();
+
+        let err = bound.sign(userauth(b"another", None)).await.unwrap_err();
+
+        assert!(matches!(err, AgentError::Failure));
+        assert!(bound.asked.lock().unwrap().is_empty());
+        let log = bound.log.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        assert!(
+            log[0].contains(": refused, the request does not match"),
+            "{log:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_forwarded_request_is_refused_unless_forwarding_is_allowed() {
+        let (devbox, prod) = (host(1), host(2));
+        for allow in [false, true] {
+            let mut bound = bound_session(|service| service.allow_forwarded = allow);
+            bound.bind(bind(&devbox, b"hop", true)).await.unwrap();
+            bound.bind(bind(&prod, b"sid", false)).await.unwrap();
+
+            let signed = bound.sign(userauth(b"sid", None)).await;
+
+            let asked = bound.asked.lock().unwrap();
+            let log = bound.log.lock().unwrap();
+            assert!(
+                log[0].contains("FORWARDED through an UNKNOWN host"),
+                "{log:?}"
+            );
+            if allow {
+                signed.unwrap();
+                assert!(log[0].ends_with(": approved"), "{log:?}");
+                // Asked every time: a forwarded request never has a scope.
+                assert_eq!(asked.len(), 1);
+                assert_eq!(asked[0].1, None);
+            } else {
+                assert!(matches!(signed.unwrap_err(), AgentError::Failure));
+                assert!(log[0].contains(": refused, it came through agent forwarding"));
+                assert!(asked.is_empty());
+            }
+        }
+    }
+
+    /// `ssh` ignores a failed bind and goes on to ask for the signature, so a
+    /// refused bind must leave the session exactly as unbound as before.
+    #[tokio::test]
+    async fn a_refused_bind_and_an_unknown_extension_fail_without_binding() {
+        let (prod, other) = (host(1), host(2));
+        let mut bound = bound_session(|_| {});
+
+        let forged = raw_bind(&blob(&prod), b"sid", (&other, b"sid"), false);
+        assert!(matches!(bound.bind(forged).await, Err(AgentError::Failure)));
+
+        let query = Extension {
+            name: "query".into(),
+            details: bind(&prod, b"sid", false).into(),
+        };
+        let err = bound.session.extension(query).await.unwrap_err();
+        assert!(matches!(err, AgentError::Proto(_)), "{err:?}");
+
+        bound.sign(userauth(b"sid", None)).await.unwrap();
+        let me = peer::identify(std::process::id() as libc::pid_t);
+        assert_eq!(
+            *bound.asked.lock().unwrap(),
+            [(Some(me.description), me.scope)]
+        );
+    }
+
+    /// The real thing: OpenSSH's own client binding its session to this
+    /// agent, against an sshd that accepts the test key. README "Verifying
+    /// your setup" has the sshd to start.
+    ///   TAPWARDEN_TEST_SSHD_PORT=2222 \
+    ///   cargo test live_openssh_client_binds_its_session -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore = "needs a local sshd that accepts the test key"]
+    async fn live_openssh_client_binds_its_session() {
+        let port = std::env::var("TAPWARDEN_TEST_SSHD_PORT").expect("TAPWARDEN_TEST_SSHD_PORT");
+        let dir = crate::test_support::TmpDir::new("live-openssh");
+        let (socket, known_hosts) = (dir.join("agent.sock"), dir.join("known_hosts"));
+        let mut bound = bound_session(|service| service.known_hosts = vec![known_hosts.clone()]);
+        let (asked, service) = (bound.asked.clone(), bound.session.service.clone());
+        bound._client = UnixStream::pair().unwrap().0;
+        tokio::spawn(listen(
+            UnixListener::bind(&socket).unwrap(),
+            TapwardenAgent(service),
+        ));
+
+        // ssh blocks; off the runtime thread so the listener keeps serving.
+        let ssh = |forward: bool, command: String| {
+            let mut ssh = std::process::Command::new("/usr/bin/ssh");
+            ssh.args(["-F", "/dev/null", "-p", &port, "-o", "BatchMode=yes"])
+                .args(["-o", "StrictHostKeyChecking=accept-new"])
+                .arg("-o")
+                .arg(format!("IdentityAgent={}", socket.display()))
+                .arg("-o")
+                .arg(format!("UserKnownHostsFile={}", known_hosts.display()))
+                .args(forward.then_some("-A"))
+                .args(["127.0.0.1", &command]);
+            async {
+                tokio::task::spawn_blocking(move || ssh.status())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            }
+        };
+        let host = format!("host \"[127.0.0.1]:{port}\"");
+
+        assert!(ssh(false, "true".into()).await.success(), "direct login");
+        // From the far end, back through the forwarded agent: refused.
+        let hop = format!(
+            "ssh -F /dev/null -p {port} -o BatchMode=yes -o StrictHostKeyChecking=no \
+             -o UserKnownHostsFile=/dev/null 127.0.0.1 true"
+        );
+        assert!(!ssh(true, hop).await.success(), "forwarded login");
+
+        let asked = asked.lock().unwrap();
+        let log = bound.log.lock().unwrap();
+        println!("asked: {asked:#?}\nlog: {log:#?}");
+        // Asked for the two direct logins only, each naming the verified host.
+        assert_eq!(asked.len(), 2);
+        for (description, _) in asked.iter() {
+            let description = description.as_deref().unwrap();
+            assert!(
+                description.ends_with(&format!("to {host} (verified by its host key)")),
+                "{description}"
+            );
+        }
+        let refused = log.iter().find(|line| line.contains("refused")).unwrap();
+        assert!(
+            refused.contains(&format!("FORWARDED through {host} to {host}: refused")),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn host_names_come_from_the_default_known_hosts_files() {
+        let files = |home: Option<&str>| {
+            known_hosts_files(home.map(Into::into))
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+        };
+        let system = ["/etc/ssh/ssh_known_hosts", "/etc/ssh/ssh_known_hosts2"];
+        assert_eq!(
+            files(Some("/Users/z")),
+            [
+                "/Users/z/.ssh/known_hosts",
+                "/Users/z/.ssh/known_hosts2",
+                system[0],
+                system[1]
+            ]
+        );
+        assert_eq!(files(None), system);
+    }
+
     /// Every verdict is logged with the key and the requester: the only
     /// record of who asked when the factor is a YubiKey with no prompt text.
     #[tokio::test]
@@ -787,9 +1096,13 @@ authorization:
             let ssh = peer::Requester {
                 description: "/usr/bin/ssh (pid 812)".into(),
                 scope: None,
+                who: "/usr/bin/ssh (pid 812)".into(),
+                program: None,
             };
-            let _ = service.sign(request.clone(), Some(&ssh)).await;
-            let _ = service.sign(request, None).await;
+            let _ = service
+                .sign(request.clone(), Some(&ssh), &Target::Unbound)
+                .await;
+            let _ = service.sign(request, None, &Target::Unbound).await;
 
             assert_eq!(
                 *lines.lock().unwrap(),
@@ -822,7 +1135,7 @@ authorization:
         });
 
         let err = service
-            .sign(request, None)
+            .sign(request, None, &Target::Unbound)
             .await
             .expect_err("an error is not an approval");
         assert!(matches!(err, AgentError::Other(_)), "{err:?}");
@@ -1035,10 +1348,13 @@ authorization:
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         // Client B signs with the key that is already loaded.
-        tokio::time::timeout(Duration::from_secs(1), service.sign(request, None))
-            .await
-            .expect("a loaded key must be usable while another fetch is pending")
-            .expect("the approved signature must succeed");
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            service.sign(request, None, &Target::Unbound),
+        )
+        .await
+        .expect("a loaded key must be usable while another fetch is pending")
+        .expect("the approved signature must succeed");
         lister.abort();
     }
 
@@ -1056,7 +1372,7 @@ authorization:
             }),
         );
         let err = empty
-            .sign(request, None)
+            .sign(request, None, &Target::Unbound)
             .await
             .expect_err("unknown key must fail");
         assert!(matches!(err, AgentError::Failure));
