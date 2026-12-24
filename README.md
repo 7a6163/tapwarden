@@ -88,6 +88,7 @@ secret_ids:
 authorization:
   mode: per_use                     # per_use | grace
   grace_seconds: 60                 # used when mode = grace
+  # allow_forwarded: true           # serve requests from `ssh -A` (default: refuse)
 ```
 
 ```sh
@@ -230,14 +231,16 @@ Each `git commit` then raises one Touch ID prompt.
 - `grace`: after an approval, the **same key** signs without a prompt for
   `grace_seconds` (measured against both monotonic and wall-clock time, so the
   window does not survive a lid-close) — for the **same kind of request**
-  only: the same program, started by the same program and, for `ssh`, with
-  the same destination argument. Other keys, programs and destinations still
-  prompt, and so does a request tapwarden cannot identify (unknown
-  executable or parent, or an `ssh` whose destination it does not show). So
-  one touch covers a `git fetch` and the `git push` after it, but not an
-  `ssh prod` or a script that talks to the agent itself. This narrows what a
-  touch covers by accident; it is not a defence against a same-uid process
-  that imitates an approved request.
+  only: the same program, started by the same program, going to the same
+  host. The host is the verified host key when the session is bound (see
+  Security model), else the `ssh` destination argument. Other keys, programs
+  and hosts still prompt, and so does a request tapwarden cannot identify
+  (unknown executable or parent, or an unbound `ssh` whose destination it
+  does not show) and every forwarded request. So one touch covers a
+  `git fetch` and the `git push` after it, but not an `ssh prod` or a script
+  that talks to the agent itself. The program part narrows what a touch
+  covers by accident; it is not a defence against a same-uid process that
+  imitates an approved request to the same host.
 
 ### Presence factor: Touch ID or YubiKey
 
@@ -306,6 +309,14 @@ TAPWARDEN_TEST_CIPHER_ID=<uuid> \
 
 # Touch ID (raises a real prompt)
 cargo test touch_id_prompt_manual -- --ignored --nocapture
+
+# Session binding and forwarding, with OpenSSH's own client. Needs an sshd on
+# 127.0.0.1 that accepts the test key (TEST_ED25519_KEY in src/test_support.rs):
+#   HostKey, AuthorizedKeysFile and PidFile in a scratch directory,
+#   ListenAddress 127.0.0.1, Port 2222, StrictModes no, UsePAM no
+#   /usr/sbin/sshd -D -e -f <that sshd_config>
+TAPWARDEN_TEST_SSHD_PORT=2222 \
+  cargo test live_openssh_client_binds_its_session -- --ignored --nocapture
 ```
 
 ## Security model
@@ -321,20 +332,50 @@ cargo test touch_id_prompt_manual -- --ignored --nocapture
   dumps and deny debugger attach, and keys, tokens and the master password are
   wiped from memory when dropped. This is best effort: it narrows what a
   memory dump can show, it does not defend against injected code.
-- The prompt names the requesting process and its parent (from the socket's
-  peer credentials) and, for `ssh`, the destination argument on its command
-  line (`…; ssh destination argument "git@github.com"`); every verdict is
-  logged with them, so a user name in the destination ends up in the log.
-  This is a hint for the human, not an access check, so approve only requests
-  you just started:
-  - a same-uid process can name its binary and its arguments anything, and
-    can hand an open agent connection to another process or `exec` a real
-    `ssh` after connecting;
-  - the destination is what was typed, not what `ssh` resolved: a `Host`
-    alias, `-o HostName=`, `-l`, `-p` or `-J` can point it elsewhere;
-  - with agent forwarding (`ssh -A`), requests the remote host makes arrive
-    through the same local `ssh` and show its destination, not the host the
-    signature will be used on.
+- **The prompt names the host the signature is for, from the host itself.**
+  OpenSSH (8.9+) binds each agent connection to its session
+  (`session-bind@openssh.com`): the server's host key and its signature over
+  the session identifier. tapwarden verifies that signature and only signs
+  for the session the connection was bound to, so the prompt and the log can
+  say `…; to host "github.com" (verified by its host key)` — the name comes
+  from your `known_hosts`, and a key that is not there is shown as
+  `an UNKNOWN host` with its fingerprint. The signature you approve is only
+  good for that session with that host, whatever the client's command line
+  claimed. Limits:
+  - it says where the signature goes, not who asked: a same-uid process can
+    still open its own connection to a host you use and ask for a touch, so
+    approve only requests you just started;
+  - names come from `~/.ssh/known_hosts`, `known_hosts2` and the files in
+    `/etc/ssh`; a host kept only in a custom `UserKnownHostsFile` or under a
+    hashed entry (`HashKnownHosts`) is not named. When several names share
+    one host key (a host and its address, or machines cloned with one key),
+    the signature is good for all of them and the prompt lists them;
+  - a host that presents a host certificate is verified by the key the
+    certificate certifies, but is named only if that key is also in
+    `known_hosts`; trusted through `@cert-authority` alone, it is shown as
+    `a host with a host certificate` and its key fingerprint;
+  - a client that does not bind (OpenSSH before 8.9, other SSH libraries,
+    `ssh-keygen -Y sign`) falls back to the hint below.
+- **Agent forwarding is refused by default.** A request that arrives through
+  `ssh -A` is made by another host, for a destination it chooses; the binds
+  show it, and tapwarden refuses it before any prompt. Set
+  `authorization.allow_forwarded: true` to serve them: the prompt then reads
+  `FORWARDED through host "devbox" to host "prod"`, and each one prompts even
+  in `grace` mode. Prefer `ProxyJump`, which needs no forwarding. Forwarding
+  is recognised from the bind your local `ssh` adds to each forwarded
+  connection — the connection counts as forwarded even when that bind's host
+  key cannot be verified — so only a local client that does not bind at all
+  can still forward unnoticed.
+- Without a session bind, the prompt names the requesting process and its
+  parent (from the socket's peer credentials) and, for `ssh`, the destination
+  argument on its command line (`…; ssh destination argument
+  "git@github.com"`). The process and its parent are shown in every case, and
+  every verdict is logged with them, so a user name in the destination ends
+  up in the log. These are hints for the human, not checks: a same-uid
+  process can name its binary and its arguments anything, can hand an open
+  agent connection to another process or `exec` a real `ssh` after
+  connecting, and the destination is what was typed, not what `ssh` resolved
+  (a `Host` alias, `-o HostName=`, `-l`, `-p` or `-J` can point it elsewhere).
 - With `credentials: keychain` (Vaultwarden), the backend credentials live in
   the macOS Keychain and **every read tapwarden makes is gated by a Touch ID
   prompt** — a recent signature approval (`grace` mode) never unlocks them.

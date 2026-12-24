@@ -110,6 +110,10 @@ pub struct Authorization {
     /// In `grace` mode: seconds a signature stays authorized before re-prompting.
     #[serde(default = "default_grace")]
     pub grace_seconds: u64,
+    /// Serve requests that arrive through agent forwarding (`ssh -A`). Off by
+    /// default: they are made by another host, for a destination it chooses.
+    #[serde(default)]
+    pub allow_forwarded: bool,
 }
 
 impl Default for Authorization {
@@ -119,6 +123,7 @@ impl Default for Authorization {
             factor: AuthFactor::default(),
             yubikey: None,
             grace_seconds: default_grace(),
+            allow_forwarded: false,
         }
     }
 }

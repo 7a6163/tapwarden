@@ -5,15 +5,34 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.0] - 2026-12-24
+
+### Added
+
+- Session binding (`session-bind@openssh.com`, sent by OpenSSH 8.9+): the
+  agent verifies the server's signature over the session and signs only for
+  that session, so the prompt and the sign log name the host from its own
+  host key — `…; to host "github.com" (verified by its host key)`, the name
+  taken from `known_hosts` — instead of from the client's command line. A
+  host key that is not in `known_hosts` is shown as unknown, with its
+  fingerprint. Host certificates and Ed25519, ECDSA and RSA host keys are
+  verified. Clients that do not bind keep the command-line hint.
+- `authorization.allow_forwarded` (default `false`).
 
 ### Changed
 
+- **Requests that arrive through agent forwarding (`ssh -A`) are now
+  refused** unless `authorization.allow_forwarded: true` is set. When
+  allowed, the prompt reads `FORWARDED through … to …` and each request
+  prompts, even in `grace` mode.
+- A request for anything but the session its connection is bound to is
+  refused.
 - `grace` mode: an approval now covers only the same key for the same kind
-  of request — the same program, started by the same program and, for `ssh`,
-  with the same destination argument. Before, it covered any request for that
-  key. A request tapwarden cannot identify always prompts. Expect more
-  prompts when switching hosts or tools within the window.
+  of request — the same program, started by the same program, going to the
+  same host (the verified host key when the session is bound, else the `ssh`
+  destination argument). Before, it covered any request for that key. A
+  request tapwarden cannot identify always prompts. Expect more prompts when
+  switching hosts or tools within the window.
 
 ## [0.3.6] - 2026-12-17
 
