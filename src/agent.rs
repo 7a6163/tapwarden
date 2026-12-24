@@ -192,12 +192,13 @@ impl KeyService {
             .collect()
     }
 
-    /// `requester` describes the connected process (`peer::describe`). It is
-    /// shown in the prompt and the log, never used to decide anything.
+    /// `requester` is the connected process (`peer::identify`). Its
+    /// description is shown in the prompt and the log; its scope only narrows
+    /// what a grace approval covers. Neither can approve anything.
     async fn sign(
         &self,
         request: SignRequest,
-        requester: Option<&str>,
+        requester: Option<&peer::Requester>,
     ) -> Result<Signature, AgentError> {
         // The key is cloned out and the lock dropped before the prompt, so a
         // pending Touch ID prompt never blocks other clients.
@@ -206,10 +207,12 @@ impl KeyService {
 
         // INVARIANT: every sign passes through the Authorizer before the key
         // is used — this gate is tapwarden's whole point.
+        let description = requester.map(|r| r.description.as_str());
         let ctx = AuthContext::Sign {
             key_comment: &comment,
             key_fingerprint: &fingerprint,
-            requester,
+            requester: description,
+            grace_scope: requester.and_then(|r| r.scope.as_deref()),
         };
         let verdict = self.authorizer.approve(&ctx).await;
         // An audit trail of who asked, for both factors — a YubiKey touch has
@@ -221,7 +224,7 @@ impl KeyService {
         };
         (self.log)(&format!(
             "tapwarden: signature with key \"{comment}\" for {}: {outcome}",
-            requester.unwrap_or("an unidentified process")
+            description.unwrap_or("an unidentified process")
         ));
         let approved = verdict.map_err(|e| AgentError::Other(e.into()))?;
         if !approved {
@@ -236,7 +239,7 @@ impl KeyService {
 struct TapwardenSession {
     service: Arc<KeyService>,
     /// Who connected, looked up once when the connection is accepted.
-    requester: Option<String>,
+    requester: Option<peer::Requester>,
 }
 
 #[ssh_agent_lib::async_trait]
@@ -246,7 +249,7 @@ impl Session for TapwardenSession {
     }
 
     async fn sign(&mut self, request: SignRequest) -> Result<Signature, AgentError> {
-        self.service.sign(request, self.requester.as_deref()).await
+        self.service.sign(request, self.requester.as_ref()).await
     }
 }
 
@@ -264,9 +267,9 @@ impl Agent<UnixListener> for TapwardenAgent {
 
 /// The connected process, via the kernel's peer credentials. Looked up at
 /// accept time: the closer to the connect, the less room for pid reuse.
-fn requester(socket: &UnixStream) -> Option<String> {
+fn requester(socket: &UnixStream) -> Option<peer::Requester> {
     let pid = socket.peer_cred().ok()?.pid()?;
-    Some(peer::describe(pid))
+    Some(peer::identify(pid))
 }
 
 /// Backend selection. Env-sourced secrets are resolved here, at use time, and
@@ -657,12 +660,28 @@ authorization:
         let grace = Arc::new(Grace::new(inner, Duration::from_secs(3600)));
         let (service, request) = service_with_authorizer(grace);
 
-        service.sign(request.clone(), None).await.unwrap();
-        service.sign(request, None).await.unwrap();
+        let to = |scope: &str| peer::Requester {
+            description: "ssh".into(),
+            scope: Some(scope.into()),
+        };
+        let (dev, prod) = (to("dev"), to("prod"));
+        let sign = |requester| service.sign(request.clone(), requester);
+
+        sign(Some(&dev)).await.unwrap();
+        sign(Some(&dev)).await.unwrap();
         assert_eq!(
             calls.load(Ordering::SeqCst),
             1,
             "second sign inside the window must not prompt"
+        );
+        sign(Some(&prod)).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "another scope prompts");
+        sign(None).await.unwrap();
+        sign(None).await.unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            4,
+            "an unidentified requester prompts every time"
         );
     }
 
@@ -702,20 +721,30 @@ authorization:
         );
     }
 
-    /// Records the requester each approval was asked for.
+    /// The requester description and grace scope one approval was asked for.
+    type Asked = (Option<String>, Option<String>);
+
     struct Recording {
         allow: bool,
-        requesters: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+        requesters: Arc<std::sync::Mutex<Vec<Asked>>>,
     }
 
     #[async_trait]
     impl Authorizer for Recording {
         async fn approve(&self, ctx: &AuthContext<'_>) -> Result<bool> {
-            let AuthContext::Sign { requester, .. } = ctx else {
+            let AuthContext::Sign {
+                requester,
+                grace_scope,
+                ..
+            } = ctx
+            else {
                 panic!("a signature must ask about a signature");
             };
-            let requester = requester.map(str::to_string);
-            self.requesters.lock().unwrap().push(requester);
+            let asked = (
+                requester.map(str::to_string),
+                grace_scope.map(str::to_string),
+            );
+            self.requesters.lock().unwrap().push(asked);
             Ok(self.allow)
         }
     }
@@ -735,8 +764,12 @@ authorization:
 
         session.sign(request).await.unwrap();
 
-        let expected = peer::describe(std::process::id() as libc::pid_t);
-        assert_eq!(*requesters.lock().unwrap(), [Some(expected)]);
+        let expected = peer::identify(std::process::id() as libc::pid_t);
+        assert!(expected.scope.is_some());
+        assert_eq!(
+            *requesters.lock().unwrap(),
+            [(Some(expected.description), expected.scope)]
+        );
     }
 
     /// Every verdict is logged with the key and the requester: the only
@@ -751,9 +784,11 @@ authorization:
                 move |line: &str| lines.lock().unwrap().push(line.to_string())
             });
 
-            let _ = service
-                .sign(request.clone(), Some("/usr/bin/ssh (pid 812)"))
-                .await;
+            let ssh = peer::Requester {
+                description: "/usr/bin/ssh (pid 812)".into(),
+                scope: None,
+            };
+            let _ = service.sign(request.clone(), Some(&ssh)).await;
             let _ = service.sign(request, None).await;
 
             assert_eq!(

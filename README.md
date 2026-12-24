@@ -229,7 +229,15 @@ Each `git commit` then raises one Touch ID prompt.
 - `per_use` (default): every signature prompts.
 - `grace`: after an approval, the **same key** signs without a prompt for
   `grace_seconds` (measured against both monotonic and wall-clock time, so the
-  window does not survive a lid-close). Other keys still prompt.
+  window does not survive a lid-close) — for the **same kind of request**
+  only: the same program, started by the same program and, for `ssh`, with
+  the same destination argument. Other keys, programs and destinations still
+  prompt, and so does a request tapwarden cannot identify (unknown
+  executable or parent, or an `ssh` whose destination it does not show). So
+  one touch covers a `git fetch` and the `git push` after it, but not an
+  `ssh prod` or a script that talks to the agent itself. This narrows what a
+  touch covers by accident; it is not a defence against a same-uid process
+  that imitates an approved request.
 
 ### Presence factor: Touch ID or YubiKey
 

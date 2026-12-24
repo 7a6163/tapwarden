@@ -36,16 +36,62 @@ impl std::fmt::Display for Process {
     }
 }
 
-/// Describe the process `pid` and the one that started it, e.g.
-/// `/usr/bin/ssh (pid 812), started by /opt/homebrew/bin/git (pid 790)`.
-/// The parent is what tells a user-started `ssh` from one a script spawned.
-/// launchd (pid 1) is left out: it parents every orphan and says nothing.
-/// An `ssh` also gets the destination from its command line.
-pub fn describe(pid: libc::pid_t) -> String {
+/// The connected process, as text for the human and as a key for `Grace`.
+#[derive(Debug, PartialEq)]
+pub struct Requester {
+    /// For the prompt and the log, e.g.
+    /// `/usr/bin/ssh (pid 812), started by /opt/homebrew/bin/git (pid 790)`.
+    /// The parent is what tells a user-started `ssh` from one a script
+    /// spawned. launchd (pid 1) is left out: it parents every orphan and says
+    /// nothing. An `ssh` also gets the destination from its command line.
+    pub description: String,
+    /// What a grace approval extends to (`scope`), or `None` when there is
+    /// not enough to tell this request from an unrelated one.
+    pub scope: Option<String>,
+}
+
+/// Look up the process `pid` and the one that started it.
+pub fn identify(pid: libc::pid_t) -> Requester {
     let requester = Process::lookup(pid);
+    let parent = parent_pid(pid).map(Process::lookup);
     let destination = destination(requester.path.as_deref(), || arguments(pid));
-    let who = describe_with(requester, parent_pid(pid).map(Process::lookup));
-    with_destination(who, destination)
+    Requester {
+        scope: scope(&requester, parent.as_ref(), destination.as_deref()),
+        description: with_destination(describe_with(requester, parent), destination),
+    }
+}
+
+/// The same program, started by the same program, going to the same place —
+/// without pids, so the next `git fetch` is the same scope as the last one.
+/// Every part is something a same-uid process can imitate: this keeps an
+/// approval from covering unrelated requests by accident, not by attack.
+///
+/// No scope when a part is missing where it should exist: an unknown
+/// executable, an unknown parent, or an `ssh` whose destination is not shown.
+/// What the prompt could not name, an approval does not extend to.
+fn scope(
+    requester: &Process,
+    parent: Option<&Process>,
+    destination: Option<&str>,
+) -> Option<String> {
+    let path = requester.path.as_deref()?;
+    let parent = match parent.filter(|p| p.pid > 1) {
+        Some(parent) => parent.path.as_deref()?.to_string_lossy(),
+        None => "".into(),
+    };
+    if is_ssh(Some(path)) && destination.is_none() {
+        return None;
+    }
+    // NUL cannot occur in a path or an argument, so the parts cannot run together.
+    let destination = destination.unwrap_or("");
+    Some(format!(
+        "{}\0{parent}\0{destination}",
+        path.to_string_lossy()
+    ))
+}
+
+fn is_ssh(path: Option<&std::path::Path>) -> bool {
+    path.and_then(|p| p.file_name()) == Some("ssh".as_ref())
 }
 
 /// Worded as what the command line says, not where the signature goes: with
@@ -90,8 +136,7 @@ fn destination(
     path: Option<&std::path::Path>,
     args: impl FnOnce() -> Option<Vec<String>>,
 ) -> Option<String> {
-    let is_ssh = path.and_then(|p| p.file_name()) == Some("ssh".as_ref());
-    ssh_destination(&is_ssh.then(args).flatten()?)
+    ssh_destination(&is_ssh(path).then(args).flatten()?)
         .filter(|d| d.len() <= 128 && d.bytes().all(|b| b.is_ascii_graphic()))
 }
 
@@ -202,6 +247,47 @@ mod tests {
 
     fn args(line: &str) -> Vec<String> {
         line.split(' ').map(str::to_string).collect()
+    }
+
+    #[test]
+    fn a_scope_is_the_program_its_parent_and_the_destination_without_pids() {
+        let ssh = |pid| process(pid, Some("/usr/bin/ssh"));
+        let git = |pid| process(pid, Some("/usr/bin/git"));
+        let github = Some("git@github.com");
+        let fetch = scope(&ssh(812), Some(&git(790)), github);
+        assert_eq!(
+            fetch.as_deref(),
+            Some("/usr/bin/ssh\0/usr/bin/git\0git@github.com")
+        );
+        // The next run of the same command is the same scope.
+        assert_eq!(scope(&ssh(901), Some(&git(900)), github), fetch);
+
+        let other_destination = scope(&ssh(812), Some(&git(790)), Some("prod"));
+        let other_parent = scope(&ssh(812), Some(&process(790, Some("/tmp/x"))), github);
+        let other_program = scope(&process(812, Some("/tmp/ssh")), Some(&git(790)), github);
+        for other in [other_destination, other_parent, other_program] {
+            assert!(other.is_some() && other != fetch, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn launchd_and_a_missing_parent_scope_alike() {
+        let keygen = process(812, Some("/usr/bin/ssh-keygen"));
+        let orphan = Some("/usr/bin/ssh-keygen\0\0".to_string());
+        assert_eq!(scope(&keygen, None, None), orphan);
+        let launchd = process(1, Some("/sbin/launchd"));
+        assert_eq!(scope(&keygen, Some(&launchd), None), orphan);
+        assert_eq!(scope(&keygen, Some(&process(0, None)), None), orphan);
+    }
+
+    #[test]
+    fn there_is_no_scope_for_what_the_prompt_could_not_name() {
+        let ssh = process(812, Some("/usr/bin/ssh"));
+        let zsh = process(790, Some("/bin/zsh"));
+        assert_eq!(scope(&process(812, None), Some(&zsh), Some("host")), None);
+        assert_eq!(scope(&ssh, Some(&process(790, None)), Some("host")), None);
+        assert_eq!(scope(&ssh, Some(&zsh), None), None);
+        assert!(scope(&ssh, Some(&zsh), Some("host")).is_some());
     }
 
     #[test]
@@ -337,13 +423,18 @@ mod tests {
         );
         assert_eq!(arguments(pid), Some(std::env::args().collect()));
 
-        let described = describe(pid);
+        let exe = executable_path(pid).unwrap();
+        let parent = executable_path(parent_pid(pid).unwrap()).unwrap();
+        let found = identify(pid);
         assert!(
-            described.starts_with(&format!(
-                "{} (pid {pid})",
-                executable_path(pid).unwrap().display()
-            )),
-            "{described}"
+            found
+                .description
+                .starts_with(&format!("{} (pid {pid})", exe.display())),
+            "{found:?}"
+        );
+        assert_eq!(
+            found.scope,
+            Some(format!("{}\0{}\0", exe.display(), parent.display()))
         );
     }
 
@@ -352,6 +443,12 @@ mod tests {
         assert_eq!(executable_path(-1), None);
         assert_eq!(parent_pid(-1), None);
         assert_eq!(arguments(-1), None);
-        assert_eq!(describe(-1), "pid -1");
+        assert_eq!(
+            identify(-1),
+            Requester {
+                description: "pid -1".into(),
+                scope: None
+            }
+        );
     }
 }
